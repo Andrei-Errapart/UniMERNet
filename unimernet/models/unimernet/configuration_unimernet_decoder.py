@@ -19,8 +19,14 @@ from typing import Any, Mapping, Optional
 
 from transformers import PreTrainedTokenizer
 from transformers.configuration_utils import PretrainedConfig
-from transformers.onnx import OnnxConfig, OnnxConfigWithPast, OnnxSeq2SeqConfigWithPast
-from transformers.onnx.utils import compute_effective_axis_dimension
+try:
+    from transformers.onnx import OnnxConfig, OnnxConfigWithPast, OnnxSeq2SeqConfigWithPast
+    from transformers.onnx.utils import compute_effective_axis_dimension
+except Exception:  # transformers.onnx may be removed/deprecated (transformers>=4.55)
+    OnnxConfig = OnnxConfigWithPast = OnnxSeq2SeqConfigWithPast = object
+
+    def compute_effective_axis_dimension(*args, **kwargs):
+        raise RuntimeError("transformers.onnx is unavailable in this transformers version")
 from transformers.utils import TensorType, is_torch_available, logging
 
 

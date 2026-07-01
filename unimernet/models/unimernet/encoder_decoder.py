@@ -430,6 +430,9 @@ class CustomMBartDecoder(MBartDecoder):
 class CustomMBartForCausalLM(MBartForCausalLM):
     def __init__(self, config):
         print("CustomMBartForCausalLM init")
+        # CustomMBartDecoder only supports eager attention (see MBART_ATTENTION_CLASSES);
+        # newer transformers default to "sdpa" and would KeyError here.
+        config._attn_implementation = "eager"
         super().__init__(config)
         # Modify the decoder within MBartDecoderWrapper
         self.model.decoder = CustomMBartDecoder(config)
@@ -589,7 +592,16 @@ class CustomMBartForCausalLM(MBartForCausalLM):
 class CustomVisionEncoderDecoderModel(VisionEncoderDecoderModel):
     def __init__(self, config):
         print("CustomVisionEncoderDecoderModel init")
+        # The vendored MBART_ATTENTION_CLASSES only implements "eager"/"flash_attention_2".
+        # transformers>=4.55 defaults _attn_implementation to "sdpa", which would KeyError when
+        # CustomMBartDecoder builds its layers. Force eager before and after super().__init__
+        # (which may autoset sdpa on the sub-configs).
+        config._attn_implementation = "eager"
+        config.encoder._attn_implementation = "eager"
+        config.decoder._attn_implementation = "eager"
         super().__init__(config)
+        self.config.encoder._attn_implementation = "eager"
+        self.config.decoder._attn_implementation = "eager"
         # Replace the MBartForCausalLM with your CustomMBartForCausalLM
         self.encoder = VariableUnimerNetModel(config.encoder)
         self.decoder = CustomMBartForCausalLM(self.config.decoder)
@@ -748,7 +760,11 @@ class DonutEncoderDecoder(nn.Module):
         config.encoder = encoder
         self.config = config
 
-        AutoModel.register(VariableUnimerNetConfig, VariableUnimerNetModel)
+        try:
+            AutoModel.register(VariableUnimerNetConfig, VariableUnimerNetModel)
+        except ValueError:
+            # Already registered (newer transformers raises on duplicate registration).
+            pass
 
         self.model = CustomVisionEncoderDecoderModel(config=self.config)
 
@@ -775,28 +791,83 @@ class DonutEncoderDecoder(nn.Module):
         ).loss
         return loss
 
+    @staticmethod
+    def _top_p_filter(logits, top_p, min_tokens_to_keep=1, filter_value=float("-inf")):
+        """Nucleus (top-p) filtering, mirroring transformers' TopPLogitsWarper."""
+        sorted_logits, sorted_indices = torch.sort(logits, descending=False)
+        cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+        # Remove tokens with cumulative probability below (1 - top_p); keep at least min_tokens_to_keep.
+        sorted_indices_to_remove = cumulative_probs <= (1 - top_p)
+        sorted_indices_to_remove[..., -min_tokens_to_keep:] = False
+        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+        return logits.masked_fill(indices_to_remove, filter_value)
+
     @torch.no_grad()
     def generate(self, pixel_values, temperature, max_new_tokens, decoder_start_token_id, do_sample, top_p,
                  **kwargs):
-
+        # Custom autoregressive decode loop that reuses the existing forward pass and threads the
+        # legacy tuple KV-cache. This deliberately bypasses HuggingFace's GenerationMixin so that
+        # UniMERNet is not coupled to the Cache/cache_position generation API that changed in
+        # transformers>=4.55. The network math is unchanged, so greedy outputs are identical to the
+        # previous VisionEncoderDecoderModel.generate() path.
         num_channels = pixel_values.shape[1]
         if num_channels == 1:
             pixel_values = pixel_values.repeat(1, 3, 1, 1)
-        outputs = self.model.generate(
-            pixel_values=pixel_values,
-            max_new_tokens=max_new_tokens,
-            decoder_start_token_id=decoder_start_token_id,
-            temperature=temperature,
-            do_sample=do_sample,
-            top_p=top_p,
-        )
-        return outputs[:, 1:]
+
+        device = pixel_values.device
+        batch_size = pixel_values.shape[0]
+        pad_token_id = self.pad_token_id
+        eos_token_id = self.model.config.eos_token_id
+
+        generated = torch.full((batch_size, 1), decoder_start_token_id, dtype=torch.long, device=device)
+        next_input = generated                          # [B, 1]
+        unfinished = torch.ones(batch_size, dtype=torch.long, device=device)
+        past_key_values = None
+        encoder_outputs = None                          # set to a BaseModelOutput after the first step
+
+        for step in range(max_new_tokens):
+            outputs = self.model(
+                pixel_values=pixel_values if encoder_outputs is None else None,
+                encoder_outputs=encoder_outputs,
+                decoder_input_ids=next_input,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+            )
+            if encoder_outputs is None:                 # run the encoder exactly once
+                encoder_outputs = BaseModelOutput(last_hidden_state=outputs.encoder_last_hidden_state)
+            past_key_values = outputs.past_key_values
+            next_token_logits = outputs.logits[:, -1, :]
+
+            if do_sample:
+                next_token_logits = next_token_logits / temperature
+                next_token_logits = self._top_p_filter(next_token_logits, top_p)
+                probs = torch.softmax(next_token_logits, dim=-1)
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_logits, dim=-1)
+
+            # Finished sequences emit pad (matches HF greedy_search behavior).
+            next_tokens = next_tokens * unfinished + pad_token_id * (1 - unfinished)
+
+            generated = torch.cat([generated, next_tokens.unsqueeze(1)], dim=1)
+            next_input = next_tokens.unsqueeze(1)
+
+            unfinished = unfinished * (next_tokens != eos_token_id).long()
+            if unfinished.max() == 0:
+                break
+
+        return generated[:, 1:]
 
 
 
 class DonutTokenizer:
     def __init__(self, path):
-        AutoImageProcessor.register(VariableUnimerNetConfig, VariableDonutImageProcessor)
+        try:
+            AutoImageProcessor.register(VariableUnimerNetConfig, VariableDonutImageProcessor)
+        except ValueError:
+            # Already registered (newer transformers raises on duplicate registration).
+            pass
         processor = VariableDonutProcessor.from_pretrained(path)
         processor.train = False
         self.tokenizer = processor.tokenizer
